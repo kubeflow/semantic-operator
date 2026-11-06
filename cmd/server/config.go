@@ -62,6 +62,10 @@ type ConnectionConfig struct {
 	TLSEnabled bool `yaml:"tlsEnabled" env:"ENGINE_TLS_ENABLED"`
 	// TLSInsecureSkipVerify disables certificate verification; development only.
 	TLSInsecureSkipVerify bool `yaml:"tlsInsecureSkipVerify" env:"ENGINE_TLS_INSECURE_SKIP_VERIFY"`
+	// TimeZone is set as the engine session time zone on every connection, so
+	// day boundaries of timestamp-with-zone columns never depend on the
+	// cluster's default. Default UTC; set it empty to leave the engine's own.
+	TimeZone string `yaml:"timeZone" env:"ENGINE_TIME_ZONE"`
 }
 
 // EngineIdentityConfig selects how a query authenticates to the engine. static

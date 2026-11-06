@@ -40,6 +40,7 @@ func toEngineConfig(e EngineConfig, q QueryConfig) dbclient.Config {
 		MaxResultBytes:        q.MaxResultBytes,
 		TLSEnabled:            e.Connection.TLSEnabled,
 		TLSInsecureSkipVerify: e.Connection.TLSInsecureSkipVerify,
+		TimeZone:              e.Connection.TimeZone,
 	}
 }
 
