@@ -370,3 +370,36 @@ func TestNewBoundsLeeway(t *testing.T) {
 		t.Errorf("leeway at the cap must be accepted: %v", err)
 	}
 }
+
+// Under passthrough the engine clients reject a token once the current time
+// passes Authenticated.Expiry, so that expiry must carry the leeway too.
+func TestLeewayExtendsEffectiveExpiry(t *testing.T) {
+	s := newJWKS(t)
+	token := func(exp time.Time) string {
+		return s.sign(t, jwt.MapClaims{"role": "analyst", "exp": exp.Unix()})
+	}
+
+	// Just expired but inside the leeway: accepted, and the effective expiry
+	// is still in the future so a passthrough check does not reject it.
+	exp := time.Now().Add(-5 * time.Second).Truncate(time.Second)
+	got, err := jwtAuth(t, s, Options{Leeway: 10 * time.Second}).Authenticate(req("Bearer "+token(exp), ""))
+	if err != nil {
+		t.Fatalf("token inside the leeway rejected: %v", err)
+	}
+	if want := exp.Add(10 * time.Second); !got.Expiry.Equal(want) {
+		t.Errorf("Expiry = %s, want exp plus leeway = %s", got.Expiry, want)
+	}
+	if time.Now().After(got.Expiry) {
+		t.Error("effective expiry already passed, so a passthrough check would still reject the token")
+	}
+
+	// Without leeway the expiry is exactly the token's exp.
+	exp = time.Now().Add(time.Hour).Truncate(time.Second)
+	got, err = jwtAuth(t, s, Options{}).Authenticate(req("Bearer "+token(exp), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Expiry.Equal(exp) {
+		t.Errorf("Expiry = %s, want exp = %s", got.Expiry, exp)
+	}
+}

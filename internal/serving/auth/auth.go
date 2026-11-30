@@ -89,9 +89,9 @@ type Options struct {
 	// RefreshInterval bounds how long a rotated signing key takes to be
 	// picked up. Default 1h.
 	RefreshInterval time.Duration
-	// Leeway is the clock skew tolerated when checking the exp, nbf, and iat
-	// claims. Zero, the default, allows none. A larger leeway keeps expired
-	// tokens valid for longer, so it may not exceed MaxLeeway.
+	// Leeway is the clock skew tolerated when checking the exp and nbf claims.
+	// Zero, the default, allows none. A larger leeway keeps expired tokens
+	// valid for longer, so it may not exceed MaxLeeway.
 	Leeway time.Duration
 }
 
@@ -105,6 +105,7 @@ type Authenticator struct {
 	engineUserClaim []string
 	copy            []string
 	parser          *jwt.Parser
+	leeway          time.Duration
 }
 
 // New builds an Authenticator. In JWT mode it fetches the JWKS immediately,
@@ -171,6 +172,7 @@ func New(ctx context.Context, opts Options) (*Authenticator, error) {
 		roleClaim:      strings.Split(roleClaim, "."),
 		copy:           opts.ClaimsToCopy,
 		parser:         jwt.NewParser(parserOpts...),
+		leeway:         opts.Leeway,
 	}
 	if opts.GroupsClaim != "" {
 		a.groupsClaim = strings.Split(opts.GroupsClaim, ".")
@@ -192,7 +194,10 @@ func (a *Authenticator) Mode() Mode { return a.mode }
 type Authenticated struct {
 	Identity governance.Identity
 	Token    string
-	Expiry   time.Time
+	// Expiry is the token's exp plus the configured leeway. The passthrough
+	// check made before the token is forwarded to the engine uses it, so it
+	// tolerates the same clock skew the validator does.
+	Expiry time.Time
 	// EngineUser is the resolved engine session user from EngineUserClaim, set
 	// only in JWT mode when that claim is configured and present. It is the
 	// value forwarded to the engine as the session user under passthrough.
@@ -247,7 +252,7 @@ func (a *Authenticator) Authenticate(r *http.Request) (Authenticated, error) {
 
 	out := Authenticated{Identity: id, Token: raw}
 	if exp, err := claims.GetExpirationTime(); err == nil && exp != nil {
-		out.Expiry = exp.Time
+		out.Expiry = exp.Time.Add(a.leeway)
 	}
 	if len(a.engineUserClaim) > 0 {
 		if v, ok := stringClaim(claims, a.engineUserClaim); ok {
