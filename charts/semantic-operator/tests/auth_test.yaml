@@ -48,6 +48,33 @@ tests:
           path: data["config.yaml"]
           pattern: 'jwksURL: "https://idp.example/jwks"'
 
+  - it: omits jwksRefreshInterval unless set
+    set:
+      engine.host: engine.example
+      server.auth.mode: jwt
+      server.auth.jwksURL: https://idp.example/jwks
+    documentSelector:
+      path: metadata.name
+      value: semantic-operator-server-config
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: 'jwksRefreshInterval:'
+
+  - it: renders the JWKS refresh interval
+    set:
+      engine.host: engine.example
+      server.auth.mode: jwt
+      server.auth.jwksURL: https://idp.example/jwks
+      server.auth.jwksRefreshInterval: 30m
+    documentSelector:
+      path: metadata.name
+      value: semantic-operator-server-config
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'jwksRefreshInterval: "30m"'
+
   - it: requires exchange settings when the identity mode is exchange
     set:
       engine.host: engine.example

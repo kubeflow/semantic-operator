@@ -101,6 +101,9 @@ type AuthConfig struct {
 	RoleClaim      string   `yaml:"roleClaim" env:"AUTH_ROLE_CLAIM"`
 	GroupsClaim    string   `yaml:"groupsClaim" env:"AUTH_GROUPS_CLAIM"`
 	ClaimsToCopy   []string `yaml:"claimsToCopy" env:"AUTH_CLAIMS_TO_COPY"`
+	// JWKSRefreshInterval bounds how long a rotated signing key takes to be
+	// picked up. Zero uses the default of one hour.
+	JWKSRefreshInterval time.Duration `yaml:"jwksRefreshInterval" env:"AUTH_JWKS_REFRESH_INTERVAL"`
 	// EngineUserClaim is the token claim used as the engine session user,
 	// required by the passthrough and exchange identity modes.
 	EngineUserClaim string `yaml:"engineUserClaim" env:"AUTH_ENGINE_USER_CLAIM"`

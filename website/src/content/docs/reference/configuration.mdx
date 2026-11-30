@@ -26,6 +26,8 @@ In `jwt` mode a bearer token is validated against the issuer's JWKS.
 
 - Signature, expiry, issuer, and audience are all checked, and only asymmetric algorithms are
   accepted because the key set is public.
+- Signing keys are re-fetched in the background every hour by default. Set
+  `server.auth.jwksRefreshInterval` (for example `30m`) to pick up a rotated key sooner.
 - The principal defaults to the `sub` claim and can be pointed at another claim.
 - Directory groups and application roles are kept separate. Built-in governance uses their
   union as policy labels, and an external provider receives both namespaces.

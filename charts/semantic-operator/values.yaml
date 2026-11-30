@@ -224,6 +224,10 @@ server:
     roleClaim: role
     # Claims copied into the identity for {{claim.name}} row-filter placeholders.
     claimsToCopy: []
+    # How often the JWKS is re-fetched in the background, so a rotated signing
+    # key is picked up within this time, for example "30m". Empty uses the
+    # default of one hour.
+    jwksRefreshInterval: ""
   # External query authorization providers. Helm renders this list into the
   # server config file (a ConfigMap mounted read-only by the server).
   # SemanticModels refer to providers by logical name through
