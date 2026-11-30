@@ -108,17 +108,19 @@ func NewServer(svc *serving.Service, version string, resolver serving.Credential
 	}, nil)
 
 	sdk.AddTool(srv, &sdk.Tool{
-		Name:        "list_models",
-		Description: "List published semantic models.",
+		Name: "list_models",
+		Description: "List published semantic models. A model's instructions apply to every " +
+			"query against it, and its examples show the questions it is meant to answer.",
 	}, func(ctx context.Context, req *sdk.CallToolRequest, _ listModelsIn) (*sdk.CallToolResult, listModelsOut, error) {
 		return nil, listModelsOut{Models: svc.Models(serving.IdentityFrom(ctx))}, nil
 	})
 
 	sdk.AddTool(srv, &sdk.Tool{
 		Name: "list_metrics",
-		Description: "List certified metrics with descriptions and synonyms. " +
-			"Always ground the user's vocabulary here before querying: a phrase like " +
-			"'revenue' or 'CLV' maps to exactly one certified metric.",
+		Description: "List certified metrics with descriptions, usage instructions, synonyms, " +
+			"and example questions. Always ground the user's vocabulary here before querying: " +
+			"a phrase like 'revenue' or 'CLV' maps to exactly one certified metric. " +
+			"Follow a metric's instructions when deciding whether it fits the question.",
 	}, func(ctx context.Context, req *sdk.CallToolRequest, in listIn) (*sdk.CallToolResult, listMetricsOut, error) {
 		m, err := svc.Resolve(in.Model, serving.IdentityFrom(ctx))
 		if err != nil {
@@ -134,7 +136,7 @@ func NewServer(svc *serving.Service, version string, resolver serving.Credential
 	sdk.AddTool(srv, &sdk.Tool{
 		Name: "list_dimensions",
 		Description: "List explicitly declared group-by dimensions (dataset.field) with " +
-			"types, synonyms, and time-dimension flags.",
+			"types, time-dimension flags, usage instructions, synonyms, and example questions.",
 	}, func(ctx context.Context, req *sdk.CallToolRequest, in listIn) (*sdk.CallToolResult, listDimensionsOut, error) {
 		m, err := svc.Resolve(in.Model, serving.IdentityFrom(ctx))
 		if err != nil {
@@ -153,7 +155,9 @@ func NewServer(svc *serving.Service, version string, resolver serving.Credential
 			"optional row filters, post-aggregation metric filters, time grain, ordering, and a row limit. " +
 			"Metric filters may reference only requested certified metrics. For highest, lowest, " +
 			"or Top-N questions, order by the requested metric and add every requested " +
-			"dimension to guarantee stable ties before setting the limit. The semantic planner compiles " +
+			"dimension to guarantee stable ties before setting the limit. Some metrics can only be " +
+			"grouped by certain dimensions. If a request is refused for that reason, the error names " +
+			"the metric and the dimension, so drop or change that dimension. The semantic planner compiles " +
 			"the request into deterministic, governed SQL and executes it on the configured " +
 			"query engine. The response includes the SQL for provenance. Do not write SQL yourself.",
 	}, func(ctx context.Context, req *sdk.CallToolRequest, in queryIn) (*sdk.CallToolResult, queryOut, error) {
