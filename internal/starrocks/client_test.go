@@ -69,3 +69,28 @@ func TestClientSupportsPerRequestIdentity(t *testing.T) {
 		t.Fatal("StarRocks client must implement dbclient.PerRequestIdentityClient")
 	}
 }
+
+// Every connection, pooled or per-request, opens with SET time_zone, so day
+// boundaries of timestamp-with-zone columns do not depend on the cluster.
+func TestBaseConfigSetsTheSessionTimeZone(t *testing.T) {
+	mc := baseConfig("h:9030", "u", "p", nil, "UTC")
+	if got := mc.Params["time_zone"]; got != "'UTC'" {
+		t.Fatalf("time_zone param = %q, want 'UTC'", got)
+	}
+	if mc := baseConfig("h:9030", "u", "p", nil, ""); len(mc.Params) != 0 {
+		t.Fatalf("an empty zone must leave the engine default, got %v", mc.Params)
+	}
+}
+
+func TestOpenRejectsAnUnsafeTimeZone(t *testing.T) {
+	for _, tz := range []string{"UTC'; DROP", "America/Los Angeles", "'UTC'"} {
+		if _, err := Open(Config{Host: "h", TimeZone: tz}); err == nil {
+			t.Errorf("time zone %q accepted", tz)
+		}
+	}
+	for _, tz := range []string{"UTC", "America/Los_Angeles", "+00:00", ""} {
+		if _, err := Open(Config{Host: "h", TimeZone: tz}); err != nil {
+			t.Errorf("time zone %q refused: %v", tz, err)
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"database/sql"
 	"fmt"
+	"regexp"
 	"time"
 
 	"github.com/kubeflow/semantic-operator/internal/dbclient"
@@ -43,7 +44,14 @@ type Client struct {
 	// tlsConfig is non-nil when the engine connection uses TLS. Passthrough
 	// requires it, because the caller's token travels in the password field.
 	tlsConfig *tls.Config
+	// timeZone is sent as the session time zone on every connection, pooled
+	// or per-request; empty leaves the engine default.
+	timeZone string
 }
+
+// timeZoneRE admits zone names (UTC, America/Los_Angeles) and offsets
+// (+00:00), or empty. It keeps the value safe to place, quoted, in SET.
+var timeZoneRE = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*|[+-][0-9]{2}:[0-9]{2})?$`)
 
 // Open creates a pooled client. It does not dial; use Ping for readiness.
 func Open(cfg Config) (*Client, error) {
@@ -63,7 +71,10 @@ func Open(cfg Config) (*Client, error) {
 		}
 	}
 
-	connector, err := mysql.NewConnector(baseConfig(addr, cfg.User, cfg.Password, tlsConfig))
+	if !timeZoneRE.MatchString(cfg.TimeZone) {
+		return nil, fmt.Errorf("starrocks: time zone %q is not a zone name or offset", cfg.TimeZone)
+	}
+	connector, err := mysql.NewConnector(baseConfig(addr, cfg.User, cfg.Password, tlsConfig, cfg.TimeZone))
 	if err != nil {
 		return nil, err
 	}
@@ -79,13 +90,13 @@ func Open(cfg Config) (*Client, error) {
 	if maxBytes <= 0 {
 		maxBytes = dbclient.DefaultMaxResultBytes
 	}
-	return &Client{db: db, addr: addr, timeout: t, maxBytes: maxBytes, tlsConfig: tlsConfig}, nil
+	return &Client{db: db, addr: addr, timeout: t, maxBytes: maxBytes, tlsConfig: tlsConfig, timeZone: cfg.TimeZone}, nil
 }
 
 // baseConfig builds the driver config shared by the static pool and by each
 // per-request connection. TLS is programmatic (a *tls.Config), so it is set
 // here rather than through a registered DSN name.
-func baseConfig(addr, user, passwd string, tlsConfig *tls.Config) *mysql.Config {
+func baseConfig(addr, user, passwd string, tlsConfig *tls.Config, timeZone string) *mysql.Config {
 	mc := mysql.NewConfig()
 	mc.Addr = addr
 	mc.Net = "tcp"
@@ -95,6 +106,10 @@ func baseConfig(addr, user, passwd string, tlsConfig *tls.Config) *mysql.Config 
 	mc.ParseTime = true
 	mc.Timeout = 10 * time.Second
 	mc.TLS = tlsConfig
+	if timeZone != "" {
+		// Sent as SET time_zone = '<zone>' right after each connection opens.
+		mc.Params = map[string]string{"time_zone": "'" + timeZone + "'"}
+	}
 	return mc
 }
 
@@ -146,7 +161,7 @@ func (c *Client) Query(ctx context.Context, cred dbclient.EngineCredential, quer
 	// user's JWT principal field in StarRocks, so the FE authenticates the query
 	// as the caller through the authentication_jwt plugin rather than treating
 	// it as impersonation.
-	connector, err := mysql.NewConnector(baseConfig(c.addr, cred.EngineUser, cred.Token, c.tlsConfig))
+	connector, err := mysql.NewConnector(baseConfig(c.addr, cred.EngineUser, cred.Token, c.tlsConfig, c.timeZone))
 	if err != nil {
 		return nil, nil, err
 	}
