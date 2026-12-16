@@ -357,9 +357,11 @@ func Build(cm *CompiledModel, d emitter.Dialect, req Request, id governance.Iden
 		}
 	}
 
-	// Partition metrics into inline (single-pass) and split (ratio needing
-	// fan-out-safe two-sided aggregation). Each name gets one class, so a
-	// repeated metric cannot read an inline copy and a split copy.
+	// Partition metrics into inline (single-pass) and split (fan-out-safe
+	// aggregation per term, deduplicated on the primary key). Plain metrics need
+	// this too: SUM over the one side of a join counts each row once per match.
+	// Each name gets one class, so a repeated metric cannot read an inline copy
+	// and a split copy.
 	reqBase := cloneSet(baseRequired)
 	seen := map[string]bool{}
 	var inline, split []*CompiledMetric
@@ -368,19 +370,13 @@ func Build(cm *CompiledModel, d emitter.Dialect, req Request, id governance.Iden
 			continue
 		}
 		seen[m.Name] = true
-		if m.Expr.Denominator == nil {
-			inline = append(inline, m)
-			for _, r := range m.Expr.Numerator.Refs {
-				baseRequired[r.Dataset] = true
-			}
-			continue
-		}
 		tentative := cloneSet(baseRequired)
 		for _, ds := range m.Expr.Datasets() {
 			tentative[ds] = true
 		}
 		root, _, rerr := b.joinTree(tentative)
-		if rerr == nil && termSafe(m.Expr.Numerator, root) && termSafe(*m.Expr.Denominator, root) {
+		// With no join path, keep a plain metric inline so flatQuery reports it.
+		if (rerr != nil && m.Expr.Denominator == nil) || (rerr == nil && metricSafe(m.Expr, root)) {
 			inline = append(inline, m)
 			for k := range tentative {
 				baseRequired[k] = true
@@ -389,7 +385,7 @@ func Build(cm *CompiledModel, d emitter.Dialect, req Request, id governance.Iden
 		}
 		split = append(split, m)
 	}
-	// A later metric can move the join root and fan out an inline ratio that
+	// A later metric can move the join root and fan out an inline metric that
 	// was safe when it was classified. Split is always correct, so demote
 	// until the inline set is safe on its own root.
 	for {
@@ -405,7 +401,7 @@ func Build(cm *CompiledModel, d emitter.Dialect, req Request, id governance.Iden
 		}
 		var keep []*CompiledMetric
 		for _, m := range inline {
-			if m.Expr.Denominator != nil && !(termSafe(m.Expr.Numerator, root) && termSafe(*m.Expr.Denominator, root)) {
+			if !metricSafe(m.Expr, root) {
 				split = append(split, m)
 				continue
 			}
@@ -474,6 +470,11 @@ func checkMetricConstraints(cm *CompiledModel, metrics []*CompiledMetric, dims [
 		}
 	}
 	return nil
+}
+
+// metricSafe reports whether every term of a metric is termSafe on root.
+func metricSafe(e expr.MetricExpr, root string) bool {
+	return termSafe(e.Numerator, root) && (e.Denominator == nil || termSafe(*e.Denominator, root))
 }
 
 func termSafe(t expr.AggTerm, root string) bool {
