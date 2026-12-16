@@ -166,6 +166,77 @@ func TestRatioClassifiedAgainstFinalJoinRoot(t *testing.T) {
 	}
 }
 
+// A plain aggregate over the one side of a join adds each row once per
+// matching fact row, so it takes the primary-key dedup path like a ratio side.
+func TestPlainMetricOverOneSideIsDeduplicated(t *testing.T) {
+	spec := testSpec()
+	spec.Ossie.Metrics = append(spec.Ossie.Metrics, metric("total_employees", "SUM(store.s_number_employees)"))
+	cm, err := Compile(spec, "semantic-system", "tpcds-retail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(req Request) string {
+		t.Helper()
+		plan, err := Build(cm, testDialect(t), req, governance.Single("admin"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return plan.SQL
+	}
+
+	// date_dim is reached through store_sales, which fans out store.
+	sql := build(Request{Metrics: []string{"total_employees"}, Dimensions: []string{"date_dim.d_year"}})
+	if !strings.Contains(sql, "SELECT DISTINCT `store`.`s_store_sk` AS `pk0`") {
+		t.Fatalf("plain metric over the fan-out join is not deduplicated on store's primary key:\n%s", sql)
+	}
+	if !strings.Contains(finalSelect(t, sql), "MAX(`num_total_employees`) AS `total_employees`") {
+		t.Fatalf("output must read the deduplicated part:\n%s", sql)
+	}
+
+	// Grouped by store alone there is no join, so it stays a single pass.
+	sql = build(Request{Metrics: []string{"total_employees"}, Dimensions: []string{"store.s_state"}})
+	if strings.Contains(sql, "WITH ") || !strings.Contains(sql, "SUM(`store`.`s_number_employees`) AS `total_employees`") {
+		t.Fatalf("plain metric without fan-out must stay inline:\n%s", sql)
+	}
+
+	// A fact metric moves the join root to store_sales; the metric filter must
+	// read the same deduplicated value as the output column.
+	sql = build(Request{
+		Metrics:       []string{"total_sales", "total_employees"},
+		Dimensions:    []string{"store.s_state"},
+		MetricFilters: []MetricFilter{{Metric: "total_employees", Op: ">", Value: 10}},
+	})
+	if strings.Contains(sql, "base_total_employees") {
+		t.Fatalf("plain metric was computed inline over the fact join:\n%s", sql)
+	}
+	if !strings.Contains(sql, "HAVING (MAX(`num_total_employees`) > 10)") {
+		t.Fatalf("metric filter must use the split value:\n%s", sql)
+	}
+}
+
+// Without a primary key there is nothing to deduplicate on, so the request is
+// refused instead of returning an over-counted sum.
+func TestPlainMetricFanOutWithoutPrimaryKeyIsRefused(t *testing.T) {
+	spec := testSpec()
+	spec.Ossie.Metrics = append(spec.Ossie.Metrics, metric("total_employees", "SUM(store.s_number_employees)"))
+	for i := range spec.Ossie.Datasets {
+		if spec.Ossie.Datasets[i].Name == "store" {
+			spec.Ossie.Datasets[i].PrimaryKey = nil
+		}
+	}
+	cm, err := Compile(spec, "semantic-system", "tpcds-retail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Build(cm, testDialect(t), Request{
+		Metrics:    []string{"total_employees"},
+		Dimensions: []string{"date_dim.d_year"},
+	}, governance.Single("admin"))
+	if err == nil || !strings.Contains(err.Error(), `metric "total_employees": aggregate over dataset "store" crosses a fan-out join but it declares no primary_key`) {
+		t.Fatalf("want a primary_key refusal, got %v", err)
+	}
+}
+
 // Plan.Columns lists every requested metric, so the SQL must too.
 func TestRepeatedFlatMetricKeepsEveryColumn(t *testing.T) {
 	cm := compiled(t)

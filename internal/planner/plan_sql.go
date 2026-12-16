@@ -350,7 +350,8 @@ func (b *builder) flatQuery(required map[string]bool, metrics []*CompiledMetric,
 	return sql + "\nHAVING " + strings.Join(having, "\n   AND "), nil
 }
 
-// sideQuery renders one side of a split ratio metric as a subquery with
+// sideQuery renders one side of a split ratio metric (or a whole split plain
+// metric) as a subquery with
 // columns d0..dn, val. When the aggregated dataset sits on the one side of
 // a join (fan-out), the rows are deduplicated on that dataset's primary key
 // before aggregating.
@@ -406,11 +407,11 @@ func (b *builder) sideQuery(t expr.AggTerm, filters []Filter) (string, error) {
 
 	// Fan-out: deduplicate on the measure dataset's primary key, then aggregate.
 	if len(measureDatasets) != 1 {
-		return "", fmt.Errorf("ratio side %s(%s) references multiple datasets and is not fan-out safe; not supported", t.Func, t.Scalar)
+		return "", fmt.Errorf("aggregate %s(%s) references multiple datasets and is not fan-out safe; not supported", t.Func, t.Scalar)
 	}
 	mds := b.cm.Datasets[measureDatasets[0]]
 	if len(mds.PrimaryKey) == 0 {
-		return "", fmt.Errorf("ratio side aggregates dataset %q across a fan-out join but it declares no primary_key", mds.Name)
+		return "", fmt.Errorf("aggregate over dataset %q crosses a fan-out join but it declares no primary_key", mds.Name)
 	}
 	var inner []selectItem
 	for i, pk := range mds.PrimaryKey {
@@ -449,7 +450,7 @@ func (b *builder) sideQuery(t expr.AggTerm, filters []Filter) (string, error) {
 	return renderSelect(b.d, outer, "FROM (\n"+indent(innerSQL)+"\n) AS "+dedup, nil, len(b.dims)), nil
 }
 
-// compositeQuery combines a base query with split ratio metrics. It stacks
+// compositeQuery combines a base query with split metrics. It stacks
 // and groups the parts because a join drops groups that one part lacks, and
 // engines that inline CTEs recompute a CTE referenced twice.
 // A missing side stays NULL, because missing activity is not always zero.
@@ -479,8 +480,17 @@ func (b *builder) compositeQuery(baseRequired map[string]bool, inline []*Compile
 		}
 		parts = append(parts, p)
 	}
+	plain := map[string]bool{}
 	for _, m := range splits {
 		num, err := b.sideQuery(m.Expr.Numerator, filters)
+		if m.Expr.Denominator == nil {
+			if err != nil {
+				return "", fmt.Errorf("metric %q: %w", m.Name, err)
+			}
+			plain[m.Name] = true
+			parts = append(parts, part{name: "m_" + m.Name + "_num", sql: num, src: []string{"val"}, dst: []string{numCol(m.Name)}})
+			continue
+		}
 		if err != nil {
 			return "", fmt.Errorf("metric %q numerator: %w", m.Name, err)
 		}
@@ -532,7 +542,7 @@ func (b *builder) compositeQuery(baseRequired map[string]bool, inline []*Compile
 	}
 	// Metric output order follows the request, mixing inline and split.
 	for _, name := range b.req.Metrics {
-		items = append(items, selectItem{Expr: b.combinedMetric(name, hasBase && containsMetric(inline, name)), Alias: name})
+		items = append(items, selectItem{Expr: b.combinedMetric(name, hasBase && containsMetric(inline, name), plain[name]), Alias: name})
 	}
 	sb.WriteString(renderSelect(b.d, items, "FROM "+b.d.QuoteIdent("stacked"), nil, len(b.dims)))
 
@@ -540,7 +550,7 @@ func (b *builder) compositeQuery(baseRequired map[string]bool, inline []*Compile
 	if len(metricFilters) > 0 {
 		predicates := make([]string, 0, len(metricFilters))
 		for _, filter := range metricFilters {
-			lhs := b.combinedMetric(filter.Metric.Name, hasBase && containsMetric(inline, filter.Metric.Name))
+			lhs := b.combinedMetric(filter.Metric.Name, hasBase && containsMetric(inline, filter.Metric.Name), plain[filter.Metric.Name])
 			predicate, err := b.renderMetricFilter(filter, lhs)
 			if err != nil {
 				return "", err
@@ -552,9 +562,12 @@ func (b *builder) compositeQuery(baseRequired map[string]bool, inline []*Compile
 	return sb.String(), nil
 }
 
-func (b *builder) combinedMetric(name string, inBase bool) string {
+func (b *builder) combinedMetric(name string, inBase, plain bool) string {
 	if inBase {
 		return "MAX(" + b.d.QuoteIdent(baseCol(name)) + ")"
+	}
+	if plain {
+		return "MAX(" + b.d.QuoteIdent(numCol(name)) + ")"
 	}
 	return "(MAX(" + b.d.QuoteIdent(numCol(name)) + ") / NULLIF(MAX(" + b.d.QuoteIdent(denCol(name)) + "), 0))"
 }
