@@ -1,6 +1,7 @@
 package trino
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -59,8 +60,18 @@ func TestLiteral(t *testing.T) {
 			t.Errorf("Literal(%v) = %q, want %q", c.in, got, c.want)
 		}
 	}
-	if _, err := d.Literal(struct{}{}); err == nil {
-		t.Error("unsupported type must error, not render")
+	for _, bad := range []any{
+		math.NaN(),
+		math.Inf(1),
+		math.Inf(-1),
+		float32(math.NaN()),
+		float32(math.Inf(1)),
+		float32(math.Inf(-1)),
+		struct{}{},
+	} {
+		if got, err := d.Literal(bad); err == nil {
+			t.Errorf("Literal(%v) = %q, want error", bad, got)
+		}
 	}
 }
 

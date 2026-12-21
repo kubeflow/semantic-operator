@@ -3,6 +3,7 @@ package trino
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -46,10 +47,17 @@ func (Dialect) Literal(v any) (string, error) {
 	case int64:
 		return strconv.FormatInt(x, 10), nil
 	case float32:
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+			return "", fmt.Errorf("non-finite float literal %v", x)
+		}
 		return strconv.FormatFloat(float64(x), 'g', -1, 32), nil
 	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return "", fmt.Errorf("non-finite float literal %v", x)
+		}
 		// JSON numbers decode as float64; render integral values as integers.
-		if x == float64(int64(x)) {
+		// Exclude >= 2^63 to avoid platform-dependent float-to-int64 overflow.
+		if x >= float64(math.MinInt64) && x < 9223372036854775808.0 && x == float64(int64(x)) {
 			return strconv.FormatInt(int64(x), 10), nil
 		}
 		return strconv.FormatFloat(x, 'g', -1, 64), nil
