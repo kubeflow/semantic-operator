@@ -368,11 +368,14 @@ func QualifyBareColumns(scalar, quotedAlias string, quote func(string) string) s
 			i++
 		}
 		word := scalar[start:i]
-		// already qualified: a.b — copy both parts untouched
+		// already qualified -- a.b, or a struct path a.b.c -- copy the whole
+		// dotted chain untouched. Copying only "a." would leave "b" looking bare
+		// and qualify it, giving a.`alias`.`b`.
 		if i < len(scalar) && scalar[i] == '.' {
-			b.WriteString(word)
-			b.WriteByte('.')
-			i++
+			for i < len(scalar) && (scalar[i] == '.' || isIdentChar(scalar[i])) {
+				i++
+			}
+			b.WriteString(scalar[start:i])
 			continue
 		}
 		j := i

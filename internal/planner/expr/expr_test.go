@@ -127,3 +127,21 @@ func TestQualifyBareColumnsUsesDialectQuote(t *testing.T) {
 		t.Errorf("double-quote dialect: got %q", got)
 	}
 }
+
+// A dotted path is already qualified (alias.column) or a struct path
+// (column.subfield.subfield); either way it is copied whole, never split.
+func TestQualifyBareColumnsCopiesDottedPathsWhole(t *testing.T) {
+	q := func(s string) string { return "`" + s + "`" }
+	cases := map[string]string{
+		"address.zipCode":        "address.zipCode",
+		"a.b.c":                  "a.b.c",
+		"x + rs.address.zipCode": "`t`.`x` + rs.address.zipCode",
+		"upper(s.name) = 'A.B'":  "upper(s.name) = 'A.B'",
+		"plain":                  "`t`.`plain`",
+	}
+	for in, want := range cases {
+		if got := QualifyBareColumns(in, "`t`", q); got != want {
+			t.Errorf("QualifyBareColumns(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
