@@ -69,6 +69,12 @@ type Config struct {
 	// engine only, and must stay false in production. Honored by the Trino
 	// client; the StarRocks client does not yet consume it.
 	TLSInsecureSkipVerify bool
+	// TimeZone is the engine session time zone, set on every connection (the
+	// StarRocks client sends SET time_zone). It decides how timestamp-with-
+	// zone columns are shown and how literal bounds such as '2026-11-04
+	// 00:00:00' are read, so day boundaries depend on it. Empty leaves the
+	// engine's default.
+	TimeZone string
 }
 
 // Factory builds a client for one engine.

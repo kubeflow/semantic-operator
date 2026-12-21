@@ -21,8 +21,11 @@ func defaults() Config {
 			MaxHeaderBytes:    1 << 20,
 		},
 		Engine: EngineConfig{
-			Dialect:  "starrocks",
-			Identity: EngineIdentityConfig{Mode: "static"},
+			Dialect: "starrocks",
+			// Day boundaries of timestamp-with-zone columns follow the session
+			// zone; pin it rather than inherit each cluster's default.
+			Connection: ConnectionConfig{TimeZone: "UTC"},
+			Identity:   EngineIdentityConfig{Mode: "static"},
 		},
 		Auth: AuthConfig{Mode: "header"},
 		Cache: CacheConfig{
