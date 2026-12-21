@@ -2,8 +2,15 @@ package serving
 
 import (
 	"encoding/json"
+	"io"
+	"log/slog"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/cache"
+
+	"github.com/kubeflow/semantic-operator/api/v1alpha1"
 	"github.com/kubeflow/semantic-operator/internal/planner"
 )
 
@@ -110,5 +117,63 @@ func TestStoreCount(t *testing.T) {
 	s.Delete("sm-a-compiled")
 	if got := s.Count(); got != 1 {
 		t.Fatalf("Count after delete: want 1, got %d", got)
+	}
+}
+
+func TestStoreEventHandlersDeleteTombstone(t *testing.T) {
+	s := NewStore()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var counts []int
+	handlers := storeEventHandlers(s, log, &WatchCallbacks{
+		OnModelCount: func(n int) { counts = append(counts, n) },
+	})
+
+	cmDirect := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "sm-direct-compiled"},
+		Data:       map[string]string{v1alpha1.CompiledModelKey: string(modelBlob(t, "sales", "v1"))},
+	}
+	cmTombstone := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "sm-tombstone-compiled"},
+		Data:       map[string]string{v1alpha1.CompiledModelKey: string(modelBlob(t, "orders", "v1"))},
+	}
+
+	handlers.OnAdd(cmDirect, false)
+	handlers.OnAdd(cmTombstone, false)
+	if got := s.Count(); got != 2 {
+		t.Fatalf("Count after adds: want 2, got %d", got)
+	}
+
+	// Normal delete event.
+	handlers.OnDelete(cmDirect)
+	if _, ok := s.Get("sales"); ok {
+		t.Fatal("sales should be removed on direct ConfigMap delete")
+	}
+
+	// Missed delete event wrapped in a client-go tombstone.
+	handlers.OnDelete(cache.DeletedFinalStateUnknown{
+		Key: "default/sm-tombstone-compiled",
+		Obj: cmTombstone,
+	})
+	if _, ok := s.Get("orders"); ok {
+		t.Fatal("orders should be removed on DeletedFinalStateUnknown tombstone")
+	}
+	if got := s.Count(); got != 0 {
+		t.Fatalf("Count after deletes: want 0, got %d", got)
+	}
+
+	// Non-ConfigMap tombstones must be ignored without panicking.
+	handlers.OnDelete(cache.DeletedFinalStateUnknown{
+		Key: "default/unknown",
+		Obj: "not-a-configmap",
+	})
+
+	wantCounts := []int{1, 2, 1, 0}
+	if len(counts) != len(wantCounts) {
+		t.Fatalf("OnModelCount calls: want %v, got %v", wantCounts, counts)
+	}
+	for i := range wantCounts {
+		if counts[i] != wantCounts[i] {
+			t.Fatalf("OnModelCount[%d]: want %d, got %d", i, wantCounts[i], counts[i])
+		}
 	}
 }
