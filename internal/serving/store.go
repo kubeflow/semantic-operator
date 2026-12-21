@@ -208,6 +208,27 @@ func WatchConfigMaps(ctx context.Context, namespace string, store *Store, log *s
 		informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = selector }))
 
 	inf := factory.Core().V1().ConfigMaps().Informer()
+	_, err = inf.AddEventHandler(storeEventHandlers(store, log, callbacks))
+	if err != nil {
+		return err
+	}
+	factory.Start(ctx.Done())
+	if !cache.WaitForCacheSync(ctx.Done(), inf.HasSynced) {
+		return fmt.Errorf("configmap informer failed to sync")
+	}
+	store.MarkSynced()
+	if callbacks != nil && callbacks.OnSync != nil {
+		callbacks.OnSync(true)
+	}
+	<-ctx.Done()
+	return nil
+}
+
+// storeEventHandlers builds the informer callbacks for compiled-model
+// ConfigMaps. DeleteFunc unwraps cache.DeletedFinalStateUnknown tombstones so
+// a delete missed during a watch reconnect still removes the model from the
+// store instead of serving stale definitions indefinitely.
+func storeEventHandlers(store *Store, log *slog.Logger, callbacks *WatchCallbacks) cache.ResourceEventHandlerFuncs {
 	ingest := func(obj any) {
 		cm, ok := obj.(*corev1.ConfigMap)
 		if !ok {
@@ -227,30 +248,31 @@ func WatchConfigMaps(ctx context.Context, namespace string, store *Store, log *s
 		log.Info("loaded compiled model", "configmap", cm.Name,
 			"model", cm.Labels[v1alpha1.LabelModel], "version", cm.Labels[v1alpha1.LabelVersion])
 	}
-	_, err = inf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+	return cache.ResourceEventHandlerFuncs{
 		AddFunc:    ingest,
 		UpdateFunc: func(_, newObj any) { ingest(newObj) },
 		DeleteFunc: func(obj any) {
-			if cm, ok := obj.(*corev1.ConfigMap); ok {
-				store.Delete(cm.Name)
-				if callbacks != nil && callbacks.OnModelCount != nil {
-					callbacks.OnModelCount(store.Count())
-				}
-				log.Info("removed compiled model", "configmap", cm.Name)
+			cm, ok := deletedConfigMap(obj)
+			if !ok {
+				return
 			}
+			store.Delete(cm.Name)
+			if callbacks != nil && callbacks.OnModelCount != nil {
+				callbacks.OnModelCount(store.Count())
+			}
+			log.Info("removed compiled model", "configmap", cm.Name)
 		},
-	})
-	if err != nil {
-		return err
 	}
-	factory.Start(ctx.Done())
-	if !cache.WaitForCacheSync(ctx.Done(), inf.HasSynced) {
-		return fmt.Errorf("configmap informer failed to sync")
+}
+
+func deletedConfigMap(obj any) (*corev1.ConfigMap, bool) {
+	if cm, ok := obj.(*corev1.ConfigMap); ok {
+		return cm, true
 	}
-	store.MarkSynced()
-	if callbacks != nil && callbacks.OnSync != nil {
-		callbacks.OnSync(true)
+	tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
+	if !ok {
+		return nil, false
 	}
-	<-ctx.Done()
-	return nil
+	cm, ok := tombstone.Obj.(*corev1.ConfigMap)
+	return cm, ok
 }
