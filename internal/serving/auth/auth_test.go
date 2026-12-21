@@ -317,3 +317,89 @@ func TestNewValidatesConfig(t *testing.T) {
 		t.Error("an unreachable JWKS must fail at startup")
 	}
 }
+
+// Leeway tolerates clock skew on exp and nbf, and only up to its size.
+func TestLeewayToleratesClockSkew(t *testing.T) {
+	s := newJWKS(t)
+	claims := func(exp, nbf time.Duration) jwt.MapClaims {
+		now := time.Now()
+		return jwt.MapClaims{
+			"role": "analyst",
+			"iss":  "https://issuer.example",
+			"aud":  "semantic",
+			"exp":  now.Add(exp).Unix(),
+			"nbf":  now.Add(nbf).Unix(),
+		}
+	}
+	cases := []struct {
+		name   string
+		claims jwt.MapClaims
+		leeway time.Duration
+		valid  bool
+	}{
+		{"just expired, no leeway", claims(-5*time.Second, -time.Hour), 0, false},
+		{"just expired, within leeway", claims(-5*time.Second, -time.Hour), 10 * time.Second, true},
+		{"expired beyond leeway", claims(-30*time.Second, -time.Hour), 10 * time.Second, false},
+		{"not yet valid, no leeway", claims(time.Hour, 5*time.Second), 0, false},
+		{"not yet valid, within leeway", claims(time.Hour, 5*time.Second), 10 * time.Second, true},
+		{"not yet valid beyond leeway", claims(time.Hour, 30*time.Second), 10 * time.Second, false},
+	}
+	for _, tc := range cases {
+		a := jwtAuth(t, s, Options{Leeway: tc.leeway})
+		_, err := a.Authenticate(req("Bearer "+s.sign(t, tc.claims), ""))
+		if tc.valid && err != nil {
+			t.Errorf("%s: unexpected error %v", tc.name, err)
+		}
+		if !tc.valid && !errors.Is(err, ErrUnauthenticated) {
+			t.Errorf("%s: err = %v, want ErrUnauthenticated", tc.name, err)
+		}
+	}
+}
+
+func TestNewBoundsLeeway(t *testing.T) {
+	s := newJWKS(t)
+	opts := func(l time.Duration) Options {
+		return Options{Mode: ModeJWT, JWKSURL: s.URL, Issuer: "https://issuer.example", Audience: "semantic", Leeway: l}
+	}
+	for _, l := range []time.Duration{-time.Second, MaxLeeway + time.Second} {
+		if _, err := New(context.Background(), opts(l)); err == nil || !strings.Contains(err.Error(), "leeway") {
+			t.Errorf("leeway %s: err = %v, want an error naming leeway", l, err)
+		}
+	}
+	if _, err := New(context.Background(), opts(MaxLeeway)); err != nil {
+		t.Errorf("leeway at the cap must be accepted: %v", err)
+	}
+}
+
+// Under passthrough the engine clients reject a token once the current time
+// passes Authenticated.Expiry, so that expiry must carry the leeway too.
+func TestLeewayExtendsEffectiveExpiry(t *testing.T) {
+	s := newJWKS(t)
+	token := func(exp time.Time) string {
+		return s.sign(t, jwt.MapClaims{"role": "analyst", "exp": exp.Unix()})
+	}
+
+	// Just expired but inside the leeway: accepted, and the effective expiry
+	// is still in the future so a passthrough check does not reject it.
+	exp := time.Now().Add(-5 * time.Second).Truncate(time.Second)
+	got, err := jwtAuth(t, s, Options{Leeway: 10 * time.Second}).Authenticate(req("Bearer "+token(exp), ""))
+	if err != nil {
+		t.Fatalf("token inside the leeway rejected: %v", err)
+	}
+	if want := exp.Add(10 * time.Second); !got.Expiry.Equal(want) {
+		t.Errorf("Expiry = %s, want exp plus leeway = %s", got.Expiry, want)
+	}
+	if time.Now().After(got.Expiry) {
+		t.Error("effective expiry already passed, so a passthrough check would still reject the token")
+	}
+
+	// Without leeway the expiry is exactly the token's exp.
+	exp = time.Now().Add(time.Hour).Truncate(time.Second)
+	got, err = jwtAuth(t, s, Options{}).Authenticate(req("Bearer "+token(exp), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Expiry.Equal(exp) {
+		t.Errorf("Expiry = %s, want exp = %s", got.Expiry, exp)
+	}
+}
