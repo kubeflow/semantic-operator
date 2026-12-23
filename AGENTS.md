@@ -95,8 +95,8 @@ leading `/* semantic-layer model=... version=... request=... */` comment for aud
   `FieldOrder`), never bare map range. Same request → byte-identical SQL.
 - Governance (`governance.Authorize`) runs **before** any SQL exists; a violation is a
   compile error (`ErrUnauthorized` → HTTP 403), never a filtered result.
-- Ratio metrics get fan-out-safe planning: sides that aggregate a non-root dataset are
-  compiled as separate CTEs deduplicated on the dataset's `primary_key`.
+- Metrics get fan-out-safe planning: a plain metric or ratio side that aggregates a
+  non-root dataset is compiled as a separate CTE deduplicated on the dataset's `primary_key`.
 - Metric expressions and row-filter predicates are parsed under **bounded grammars**
   (`internal/planner/expr`); anything outside them fails at validation, never at query time.
 - A field is groupable only when its Ossie field has a `dimension` declaration. Compilation
