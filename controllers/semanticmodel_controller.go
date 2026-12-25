@@ -223,7 +223,7 @@ func (r *SemanticModelReconciler) bind(ctx context.Context, compiled *planner.Co
 			if isBareIdent(f.Expr) {
 				if t, ok := colTypes[f.Expr]; ok {
 					f.Type = t
-				} else {
+				} else if expr.QualifyBareColumns(f.Expr, "", r.Dialect.QuoteIdent) != f.Expr {
 					missing = append(missing, fname+" (column "+f.Expr+")")
 				}
 			}

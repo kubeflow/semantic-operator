@@ -3,6 +3,8 @@ package v1alpha1
 import (
 	"fmt"
 	"strings"
+
+	"github.com/kubeflow/semantic-operator/internal/planner/expr"
 )
 
 // DialectPreference is the order in which expression dialects are selected
@@ -15,6 +17,9 @@ func (e Expression) Select() (string, bool) {
 	for _, d := range DialectPreference {
 		for _, de := range e.Dialects {
 			if de.Dialect == d {
+				if d == "STARROCKS" {
+					return expr.StandardStrings(de.Expression), true
+				}
 				return de.Expression, true
 			}
 		}

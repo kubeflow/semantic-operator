@@ -12,6 +12,7 @@ package expr
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode"
@@ -215,7 +216,7 @@ func (p *parser) readNumber() string {
 }
 
 func isIdentChar(c byte) bool {
-	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+	return isIdentStart(c) || c >= '0' && c <= '9'
 }
 
 // sqlKeywords are identifiers never treated as column references when
@@ -228,6 +229,99 @@ var sqlKeywords = map[string]bool{
 	"DIV": true, "MOD": true,
 }
 
+// Names in a scalar expression. Engines differ in the quotes they put around one.
+const (
+	bareName   = `[A-Za-z_[:^ascii:]][\w[:^ascii:]]*`
+	quotedName = `(?:"(?:""|[^"])*"|` + "`(?:``|[^`])*`)"
+	anyName    = `(?:` + bareName + `|` + quotedName + `)`
+)
+
+// infixOperators are operators only after a value. Trino allows them as column
+// names, so they are not in sqlKeywords.
+var infixOperators = map[string]bool{"XOR": true, "REGEXP": true, "RLIKE": true}
+
+// niladicFunctions are called without parentheses. They are not in sqlKeywords,
+// because in a row filter these names are columns.
+var niladicFunctions = map[string]bool{
+	"CURRENT_DATE": true, "CURRENT_TIME": true, "CURRENT_TIMESTAMP": true,
+	"CURRENT_USER": true, "LOCALTIME": true, "LOCALTIMESTAMP": true,
+}
+
+// lexeme matches the next piece of a scalar expression. The first group is a value
+// and the last one a word or a dotted name. The groups between them hold no column,
+// because a word there belongs to the SQL around it, as in EXTRACT(YEAR FROM ts).
+var lexeme = regexp.MustCompile(`(?is)(` +
+	`(?:(\w+)\s*)?'(?:''|[^'])*'|` + // 'text', DATE '2024-01-01', X'1F'
+	`(\d[\w.]*|` + quotedName + `(?:\.` + anyName + `)+)|` + // 1e3, "a"."b"
+	`\.(` + anyName + `)|` + // a field of a row, as in items[1].price
+	`"((?:""|[^"])*")|` + "`((?:``|[^`])*`)|" + // a quoted column
+	`[)\]])|(` +
+	`--[^\n]*\n|/\*.*?\*/|` +
+	`AT\s+TIME\s+ZONE\b|ON\s+(?:EMPTY|ERROR)\b|ARRAY\s*\[|` +
+	`(?:EXTRACT\s*\(\s*\w+|BOTH|LEADING|TRAILING|DISTINCT)\s+FROM\b|` +
+	`TIMESTAMP(?:ADD|DIFF)\s*\(\s*\w+|INTERVAL\s+\d+\s+\w+\s*,\s*(?:FLOOR|CEIL)\b|` +
+	`(?:PARTITION|ORDER)\s+BY\b|OVER\s*\(\s*(?:ROWS|RANGE)\b|UNBOUNDED\s+\w+|CURRENT\s+ROW\b)|` +
+	`(` + bareName + `(?:\.` + bareName + `)?)|\S`)
+
+// lambda matches where a parameter of a lambda is declared, x -> or x, y) ->. A path
+// in quotes follows the arrow that reads JSON.
+var lambda = regexp.MustCompile(`^` + bareName + `(?:[^()]*\))?\s*->\s*[^\s'"]`)
+
+// starrocksText matches the string literals of StarRocks, and the comments and
+// quoted names in which a quote does not open one.
+var starrocksText = regexp.MustCompile("(?s)--[^\n]*|/\\*.*?\\*/|`[^`]*`|" + `'(?:\\.|''|[^'\\])*'|"(?:\\.|""|[^"\\])*"`)
+
+// StandardStrings writes the string literals of a StarRocks expression in single
+// quotes, with a quote inside doubled. Other backslash escapes stay as they are.
+func StandardStrings(sql string) string {
+	return starrocksText.ReplaceAllStringFunc(sql, func(s string) string {
+		q := s[:1]
+		if q != "'" && q != `"` {
+			return s
+		}
+		s = strings.NewReplacer(`\\`, `\\`, `\'`, `'`, `\"`, `"`, q+q, q).Replace(s[1 : len(s)-1])
+		return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+	})
+}
+
+// mask overwrites, byte for byte, the words of a scalar expression that are neither
+// a column nor recognized on their own like keywords, functions and string literals.
+func mask(scalar string) string {
+	out, params := []byte(scalar), map[string]bool{}
+	blank := func(from, to int) {
+		for i := from; i < to; i++ {
+			out[i] = '#'
+		}
+	}
+	value := false // a word that follows a value is an operator or a unit
+	for _, m := range lexeme.FindAllStringSubmatchIndex(scalar, -1) {
+		word := len(m) - 2
+		for g := 4; g < word; g += 2 {
+			blank(m[g], m[g+1])
+		}
+		if m[word] < 0 {
+			value = m[2] >= 0
+			continue
+		}
+		from, to := m[word], m[word+1]
+		text := strings.ToUpper(scalar[from:to])
+		head, _, dotted := strings.Cut(text, ".")
+		params[text] = params[text] || lambda.MatchString(scalar[from:])
+		operator := value && infixOperators[text]
+		if params[head] || niladicFunctions[text] || value && !dotted {
+			blank(from, to)
+		}
+		if text != "NOT" { // a NOT RLIKE b: the word after NOT still follows a
+			value = text == "END" || !operator && !sqlKeywords[text] && text != "FROM" && text != "FOR"
+		}
+		if text == "AS" { // CAST(x AS type): the type ends at the closing parenthesis
+			typ, _ := (&parser{in: scalar, pos: to}).readBalanced()
+			blank(to, to+len(typ))
+		}
+	}
+	return string(out)
+}
+
 // ScanRefs extracts dataset.field references from a scalar expression.
 // Bare identifiers that are not followed by '(' (function calls) and not
 // keywords are rejected: inside metric expressions every column must be
@@ -235,6 +329,8 @@ var sqlKeywords = map[string]bool{
 func ScanRefs(scalar string) ([]FieldRef, error) {
 	var refs []FieldRef
 	seen := map[string]bool{}
+	// A name in quotes is a bare identifier too, so it has to be seen as one.
+	orig, scalar := scalar, mask(strings.NewReplacer(`"`, " ", "`", " ").Replace(scalar))
 	i := 0
 	for i < len(scalar) {
 		c := scalar[i]
@@ -282,13 +378,13 @@ func ScanRefs(scalar string) ([]FieldRef, error) {
 		if word == "*" {
 			continue
 		}
-		return nil, fmt.Errorf("bare identifier %q in %q: metric scalars must qualify columns as dataset.field", word, scalar)
+		return nil, fmt.Errorf("bare identifier %q in %q: metric scalars must qualify columns as dataset.field", word, orig)
 	}
 	return refs, nil
 }
 
 func isIdentStart(c byte) bool {
-	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0x80
 }
 
 // RewriteRefs replaces every dataset.field reference in scalar with the
@@ -296,6 +392,7 @@ func isIdentStart(c byte) bool {
 // literals are preserved and only exact dataset.field tokens are replaced.
 func RewriteRefs(scalar string, repl func(FieldRef) string) string {
 	var b strings.Builder
+	orig, scalar := scalar, mask(scalar)
 	i := 0
 	for i < len(scalar) {
 		c := scalar[i]
@@ -312,7 +409,7 @@ func RewriteRefs(scalar string, repl func(FieldRef) string) string {
 			continue
 		}
 		if !isIdentStart(c) {
-			b.WriteByte(c)
+			b.WriteByte(orig[i])
 			i++
 			continue
 		}
@@ -336,12 +433,25 @@ func RewriteRefs(scalar string, repl func(FieldRef) string) string {
 }
 
 // QualifyBareColumns prefixes bare column identifiers in a scalar SQL
-// expression (a field expression or row-filter predicate, written against a
-// single dataset's physical columns) with the given quoted alias, quoting
-// each column through the dialect's quote function. Function names,
-// keywords, already-qualified identifiers, and string literals are left
-// alone.
+// expression (a field expression, written against a single dataset's
+// physical columns) with the given quoted alias, quoting each column
+// through the dialect's quote function. Function names, keywords,
+// already-qualified identifiers, and string literals are left alone.
 func QualifyBareColumns(scalar, quotedAlias string, quote func(string) string) string {
+	if quote("x")[0] == '`' {
+		scalar = StandardStrings(scalar)
+	}
+	return qualify(scalar, mask(scalar), quotedAlias, quote)
+}
+
+// QualifyPredicate does the same for a row filter that ParsePredicate accepts.
+// Every name in it is a column, also one like current_user.
+func QualifyPredicate(predicate, quotedAlias string, quote func(string) string) string {
+	return qualify(predicate, predicate, quotedAlias, quote)
+}
+
+// qualify looks for columns in scalar, which is orig after mask, and copies the rest from orig.
+func qualify(orig, scalar, quotedAlias string, quote func(string) string) string {
 	var b strings.Builder
 	i := 0
 	for i < len(scalar) {
@@ -359,7 +469,10 @@ func QualifyBareColumns(scalar, quotedAlias string, quote func(string) string) s
 			continue
 		}
 		if !isIdentStart(c) {
-			b.WriteByte(c)
+			if c == quote("x")[0] { // a quoted column
+				b.WriteString(quotedAlias + ".")
+			}
+			b.WriteByte(orig[i])
 			i++
 			continue
 		}

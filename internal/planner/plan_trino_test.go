@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kubeflow/semantic-operator/api/v1alpha1"
 	"github.com/kubeflow/semantic-operator/internal/emitter"
 	_ "github.com/kubeflow/semantic-operator/internal/emitter/trino"
 	"github.com/kubeflow/semantic-operator/internal/governance"
@@ -52,7 +53,7 @@ func TestTrinoCompositeRatioWithRowFilterHasNoBackticks(t *testing.T) {
 	// store_productivity splits into num/den CTEs; the denominator aggregates
 	// store across a fan-out join, forcing the dedup subquery (t/mval/val).
 	// The tx_analyst role adds a row-filter predicate, exercising
-	// QualifyBareColumns under the dialect quote function.
+	// QualifyPredicate under the dialect quote function.
 	plan, err := Build(cm, trinoDialect(t), Request{
 		Metrics:    []string{"store_productivity"},
 		Dimensions: []string{"store.s_state"},
@@ -154,5 +155,60 @@ func TestTrinoCompositeMetricFilterUsesFinalValues(t *testing.T) {
 		"\nORDER BY 2 DESC\nLIMIT 4"
 	if !strings.Contains(plan.SQL, want) {
 		t.Fatalf("missing final Trino composite predicate:\n%s", plan.SQL)
+	}
+}
+
+// A field is a raw SQL scalar and a metric aggregates one: only their columns are
+// qualified, everything around them reaches the engine as written.
+func TestExpressionsReachTheEngineAsWritten(t *testing.T) {
+	for _, tc := range []struct {
+		d                         emitter.Dialect
+		field, metric, dim, total string
+	}{
+		{testDialect(t), "array_map(x -> x + 1, i_sizes)", `SUM(CASE WHEN item.i_brand = "Acme" THEN store_sales.ss_net_profit END)`,
+			"(array_map(x -> x + 1, `item`.`i_sizes`)) AS `item.probe`", "SUM(CASE WHEN `item`.`i_brand` = 'Acme' THEN `store_sales`.`ss_net_profit` END)"},
+		{trinoDialect(t), "any_match(i_tags, t -> t = 'vip')", "SUM(CAST(store_sales.ss_net_profit AS DECIMAL(10, 2)))",
+			`(any_match("item"."i_tags", t -> t = 'vip')) AS "item.probe"`, `SUM(CAST("store_sales"."ss_net_profit" AS DECIMAL(10, 2)))`},
+	} {
+		spec := testSpec()
+		for i := range spec.Ossie.Datasets {
+			if ds := &spec.Ossie.Datasets[i]; ds.Name == "item" {
+				ds.Fields = append(ds.Fields, dimensionField("probe", tc.field))
+			}
+		}
+		spec.Ossie.Metrics = append(spec.Ossie.Metrics, v1alpha1.Metric{Name: "probe", Expression: v1alpha1.Expression{
+			Dialects: []v1alpha1.DialectExpression{{Dialect: "STARROCKS", Expression: tc.metric}}}})
+		cm, err := Compile(spec, "semantic-system", "tpcds-retail")
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := Build(cm, tc.d, Request{Metrics: []string{"probe"}, Dimensions: []string{"item.probe"}}, governance.Single("admin"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(plan.SQL, tc.dim) || !strings.Contains(plan.SQL, tc.total) {
+			t.Errorf("want %s and %s in\n%s", tc.dim, tc.total, plan.SQL)
+		}
+	}
+}
+
+// Without the qualifier, current_user would compare the user the operator connects as.
+func TestRowFilterOnColumnNamedLikeFunction(t *testing.T) {
+	spec := testSpec()
+	for i := range spec.Governance.Roles {
+		if r := &spec.Governance.Roles[i]; r.Name == "tx_analyst" {
+			r.RowFilters[0].Predicate = "current_user = 'alice'"
+		}
+	}
+	cm, err := Compile(spec, "semantic-system", "tpcds-retail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := Build(cm, trinoDialect(t), Request{Metrics: []string{"total_sales"}}, governance.Single("tx_analyst"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `("store"."current_user" = 'alice')`; !strings.Contains(plan.SQL, want) {
+		t.Errorf("missing %s in:\n%s", want, plan.SQL)
 	}
 }
