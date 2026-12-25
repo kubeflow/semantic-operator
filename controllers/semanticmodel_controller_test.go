@@ -496,3 +496,28 @@ func TestReconcileFlagsMissingPrimaryKeyColumn(t *testing.T) {
 		t.Fatal("drift must block publication of the artifact")
 	}
 }
+
+// A field may be a literal or a niladic function: neither names a column.
+func TestReconcileLiteralFieldIsNotDrift(t *testing.T) {
+	cr := demoCR()
+	ds := &cr.Spec.Ossie.Datasets[1]
+	for _, x := range []string{"1", "CURRENT_DATE"} {
+		ds.Fields = append(ds.Fields, semanticv1alpha1.Field{Name: "f" + x, Expression: semanticv1alpha1.Expression{
+			Dialects: []semanticv1alpha1.DialectExpression{{Dialect: "ANSI_SQL", Expression: x}}}})
+	}
+	cl := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).
+		WithStatusSubresource(&semanticv1alpha1.SemanticModel{}).Build()
+	d, _ := emitter.Get("starrocks")
+	r := &SemanticModelReconciler{Client: cl, DB: &fakeStarRocks{tables: healthyTables()}, Dialect: d}
+
+	name := types.NamespacedName{Name: "retail", Namespace: "default"}
+	reconcileOnce(t, r, name)
+
+	var got semanticv1alpha1.SemanticModel
+	if err := cl.Get(context.Background(), name, &got); err != nil {
+		t.Fatal(err)
+	}
+	if meta.IsStatusConditionTrue(got.Status.Conditions, semanticv1alpha1.ConditionDriftDetected) {
+		t.Fatalf("unexpected drift: %+v", got.Status.Conditions)
+	}
+}

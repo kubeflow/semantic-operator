@@ -1,6 +1,7 @@
 package expr
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -142,6 +143,89 @@ func TestQualifyBareColumnsCopiesDottedPathsWhole(t *testing.T) {
 	for in, want := range cases {
 		if got := QualifyBareColumns(in, "`t`", q); got != want {
 			t.Errorf("QualifyBareColumns(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Only columns are qualified. A word that belongs to the SQL around them, to a
+// literal or to a comment stays as written.
+func TestQualifyBareColumnsReadsSQL(t *testing.T) {
+	double := func(s string) string { return `"` + s + `"` }
+	for _, tc := range []struct {
+		name     string
+		quote    func(string) string
+		in, want string
+	}{
+		{"cast", backtick, "CAST(a AS DECIMAL(10, 2)) * 1e3", "CAST(`s`.`a` AS DECIMAL(10, 2)) * 1e3"},
+		{"extract", backtick, "EXTRACT(YEAR FROM sold_at)", "EXTRACT(YEAR FROM `s`.`sold_at`)"},
+		{"interval", backtick, "DATE_ADD(d, INTERVAL n DAY)", "DATE_ADD(`s`.`d`, INTERVAL `s`.`n` DAY)"},
+		{"typed literal and comment", backtick, "d >= DATE '2026-01-31' /* gross */", "`s`.`d` >= DATE '2026-01-31' /* gross */"},
+		{"line comment", backtick, "a -- net\n + b", "`s`.`a` -- net\n + `s`.`b`"},
+		{"quoted column", backtick, "`Order Date` + year", "`s`.`Order Date` + `s`.`year`"},
+		{"infix word", backtick, "name NOT RLIKE pattern AND regexp > 0", "`s`.`name` NOT RLIKE `s`.`pattern` AND `s`.`regexp` > 0"},
+		{"column named like a keyword", backtick, "TRIM(leading) || trim(following)", "TRIM(`s`.`leading`) || trim(`s`.`following`)"},
+		{"double-quoted string", backtick, `CASE WHEN state = "free" THEN a END`, "CASE WHEN `s`.`state` = 'free' THEN `s`.`a` END"},
+		{"escaped quote", backtick, `note = 'it\'s' OR a`, "`s`.`note` = 'it''s' OR `s`.`a`"},
+		{"starrocks lambda", backtick, "array_map(x -> x * rate, prices)", "array_map(x -> x * `s`.`rate`, `s`.`prices`)"},
+		{"lambda with two parameters", backtick, "array_map((x, y) -> x * y, a, b)", "array_map((x, y) -> x * y, `s`.`a`, `s`.`b`)"},
+		{"json arrow", backtick, "CAST(j->'$.a' AS INT)", "CAST(`s`.`j`->'$.a' AS INT)"},
+		{"field of an element", backtick, "items[1].price", "`s`.`items`[1].price"},
+		{"slice boundary", backtick, "time_slice(ts, INTERVAL 15 MINUTE, FLOOR)", "time_slice(`s`.`ts`, INTERVAL 15 MINUTE, FLOOR)"},
+		{"accented name", backtick, "größe * 2", "`s`.`größe` * 2"},
+		{"window", backtick, "SUM(a) OVER (PARTITION BY b ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+			"SUM(`s`.`a`) OVER (PARTITION BY `s`.`b` ORDER BY `s`.`d` ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"},
+		{"quoted identifier", double, `contains(ARRAY['CA'], "State") AND d < CURRENT_DATE`, `contains(ARRAY['CA'], "s"."State") AND "s"."d" < CURRENT_DATE`},
+		{"trino lambda", double, "any_match(scores, x -> x > threshold)", `any_match("s"."scores", x -> x > "s"."threshold")`},
+		{"field of a call", double, "element_at(items, 1).price", `element_at("s"."items", 1).price`},
+		{"returning type", double, "json_value(j, 'lax $.n' RETURNING BIGINT)", `json_value("s"."j", 'lax $.n' RETURNING BIGINT)`},
+		{"time zone", double, "ts AT TIME ZONE 'UTC'", `"s"."ts" AT TIME ZONE 'UTC'`},
+		{"backslash", double, `path = 'C:\' AND b = 'x'`, `"s"."path" = 'C:\' AND "s"."b" = 'x'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := QualifyBareColumns(tc.in, tc.quote("s"), tc.quote); got != tc.want {
+				t.Errorf("QualifyBareColumns(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// Every name in a row filter is a column, also one that is a function elsewhere.
+func TestQualifyPredicateKeepsColumns(t *testing.T) {
+	in := "current_user = 'alice' AND NOT (regexp IS NULL OR année IN (2025, 2026))"
+	if _, err := ParsePredicate(in); err != nil {
+		t.Fatal(err)
+	}
+	want := "`s`.`current_user` = 'alice' AND NOT (`s`.`regexp` IS NULL OR `s`.`année` IN (2025, 2026))"
+	if got := QualifyPredicate(in, "`s`", backtick); got != want {
+		t.Errorf("QualifyPredicate(%q) = %q, want %q", in, got, want)
+	}
+}
+
+func TestParseReadsSQL(t *testing.T) {
+	for _, tc := range []struct{ name, in, refs, want string }{
+		{"cast and extract", `SUM(CASE WHEN EXTRACT(YEAR FROM a.d) = 2026 AND a.note != 'x.y' THEN CAST(a.amt AS DECIMAL(10, 2)) * 1e3 END)`,
+			"[a.d a.note a.amt]", `CASE WHEN EXTRACT(YEAR FROM <d>) = 2026 AND <note> != 'x.y' THEN CAST(<amt> AS DECIMAL(10, 2)) * 1e3 END`},
+		{"lambda", "SUM(reduce(a.items, 0, (n, x) -> n + x.qty, n -> n))", "[a.items]", "reduce(<items>, 0, (n, x) -> n + x.qty, n -> n)"},
+		{"field of an element", "SUM(a.items[1].price)", "[a.items]", "<items>[1].price"},
+		{"field of a row", "SUM(a.totals.net)", "[a.totals]", "<totals>.net"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := Parse(tc.in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := fmt.Sprint(m.Numerator.Refs); got != tc.refs {
+				t.Errorf("refs = %s, want %s", got, tc.refs)
+			}
+			if got := RewriteRefs(m.Numerator.Scalar, func(r FieldRef) string { return "<" + r.Field + ">" }); got != tc.want {
+				t.Errorf("RewriteRefs = %s, want %s", got, tc.want)
+			}
+		})
+	}
+	// A column must stay dataset-qualified however it is quoted or named.
+	for _, in := range []string{`SUM(a.x + "qty")`, "SUM(a.x + `qty`)", "SUM(a.x + following)", "SUM(a.x -- net)"} {
+		if _, err := Parse(in); err == nil {
+			t.Errorf("Parse(%q) accepted an unqualified column", in)
 		}
 	}
 }

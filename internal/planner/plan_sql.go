@@ -256,7 +256,7 @@ func (b *builder) whereClauses(filters []Filter, inTree map[string]bool) ([]stri
 			if !inTree[rf.Dataset] {
 				return nil, fmt.Errorf("internal: row filter dataset %q not in join tree", rf.Dataset)
 			}
-			conj = append(conj, "("+expr.QualifyBareColumns(rf.Predicate, b.alias(rf.Dataset), b.d.QuoteIdent)+")")
+			conj = append(conj, "("+expr.QualifyPredicate(rf.Predicate, b.alias(rf.Dataset), b.d.QuoteIdent)+")")
 		}
 		if len(conj) > 0 {
 			roleTerms = append(roleTerms, "("+strings.Join(conj, " AND ")+")")
